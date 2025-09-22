@@ -25,7 +25,7 @@ enum XcodePath {
                 return url.deletingLastPathComponent().deletingLastPathComponent()
             }
         } catch {
-            print("Error getting Xcode path: \(error)")
+            fputs("Error getting Xcode path: \(error)\n", stderr)
         }
         
         return URL(fileURLWithPath: defaultPath)

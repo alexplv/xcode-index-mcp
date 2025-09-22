@@ -73,7 +73,7 @@ final class RealIndexReader: IndexReader {
         self.indexStore = indexStore
 
         pollForUnitChangesAndWait(isInitialScan: true)
-        print("Done initializing")
+        fputs("Done initializing IndexReader\n", stderr)
         status = .available
     }
     
@@ -84,25 +84,25 @@ final class RealIndexReader: IndexReader {
     }
 
     func symbolOccurrences(inFilePath path: String, lineNumber: Int) throws -> [SymbolOccurrence] {
-        print("Getting symbol occurrences from Index Reader \(path) at line \(lineNumber)")
-        
+        fputs("Getting symbol occurrences from Index Reader \(path) at line \(lineNumber)\n", stderr)
+
         // Validate file path
         let fileManager = FileManager.default
         let absolutePath: String
-        
+
         if path.hasPrefix("/") {
             absolutePath = path
         } else {
             // Convert relative path to absolute path using current working directory
             absolutePath = fileManager.currentDirectoryPath + "/" + path
         }
-        
+
         guard fileManager.fileExists(atPath: absolutePath) else {
             throw IndexReaderError.fileNotFound(path: absolutePath)
         }
-        
+
         let occurrences = indexStore.symbolOccurrences(inFilePath: absolutePath)
-        print("Filtering \(occurrences.count) occurrences for lineNumber:\(lineNumber)")
+        fputs("Filtering \(occurrences.count) occurrences for lineNumber:\(lineNumber)\n", stderr)
         return occurrences.filter { occurrence in
             let location = occurrence.location
             return location.path == absolutePath && location.line == lineNumber

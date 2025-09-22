@@ -11,6 +11,23 @@ import os
 import signal
 import atexit
 
+from .exceptions import (
+    SwiftServiceError,
+    ProcessCrashedError,
+    ProcessStartupError,
+    CommunicationError,
+    ProcessTimeoutError,
+    JSONDecodeError,
+    SwiftIndexError,
+    ProcessRestartLimitExceededError,
+    wrap_subprocess_error,
+    wrap_json_error,
+    is_recoverable_error,
+    get_error_severity
+)
+from .config import SwiftIndexConfig, load_config
+from .logging import create_logger, request_logging, StructuredLogger
+
 mcp = FastMCP("xcode-index-mcp", instructions="""
 This tool helps you browse and search through Xcode's project index store, which contains information about symbols in your codebase.
 
@@ -65,14 +82,42 @@ class SwiftService:
             cls._instance = super(SwiftService, cls).__new__(cls)
         return cls._instance
 
-    def __init__(self):
+    def __init__(self, config: Optional[SwiftIndexConfig] = None):
         logger.info("Initialized Swift service object. Not loaded yet.")
         if not SwiftService._initialized:
-            self.host = 'localhost'
-            self.port = 7949
-            self.reader: Optional[asyncio.StreamReader] = None
-            self.writer: Optional[asyncio.StreamWriter] = None
-            self.swift_process: Optional[subprocess.Popen] = None
+            # Load configuration
+            self.config = config or load_config()
+
+            # Create structured logger
+            self.structured_logger = create_logger("swift_service", self.config)
+            self.structured_logger.info(f"Using configuration: {self.config}")
+
+            # Connection settings
+            self.connection_mode = self.config.connection_mode
+            self.host = self.config.tcp_host
+            self.port = self.config.tcp_port
+
+            # Restart configuration
+            self.max_restart_attempts = self.config.max_restart_attempts
+            self.restart_delay = self.config.restart_delay
+            self.restart_on_crash = self.config.restart_on_crash
+
+            # Process management state
+            self.restart_count = 0
+            self.last_restart_time = 0.0
+            self.process_start_time = 0.0
+
+            if self.connection_mode == "stdio":
+                logger.info("Using STDIO connection mode")
+                # For stdio mode, we don't need TCP connection variables
+                self.swift_process: Optional[subprocess.Popen] = None
+            else:
+                logger.info("Using TCP connection mode")
+                # TCP mode variables
+                self.reader: Optional[asyncio.StreamReader] = None
+                self.writer: Optional[asyncio.StreamWriter] = None
+                self.swift_process: Optional[subprocess.Popen] = None
+
             SwiftService._initialized = True
             # Register cleanup on Python process exit
             atexit.register(self._cleanup)
@@ -82,23 +127,183 @@ class SwiftService:
         logger.info("Running Swift service cleanup on process exit")
         if self.swift_process:
             try:
-                # Try to terminate the process group
-                os.killpg(os.getpgid(self.swift_process.pid), signal.SIGTERM)
-                # Wait a bit for graceful termination
-                self.swift_process.wait(timeout=2)
+                if self.connection_mode == "stdio":
+                    # For stdio mode with async subprocess, use sync termination
+                    # (atexit cleanup can't use async operations)
+                    self.swift_process.terminate()
+                    # For async subprocess, we can't use wait() directly in sync context
+                    # Just terminate and let the OS clean up if needed
+                    import time
+                    time.sleep(0.5)  # Give process time to terminate
+                    try:
+                        # Try kill if still running
+                        if self.swift_process.returncode is None:
+                            self.swift_process.kill()
+                    except:
+                        pass
+                else:
+                    # For TCP mode, use process group termination (sync subprocess)
+                    # Check if pid is actually an integer (not a Mock)
+                    if isinstance(self.swift_process.pid, int):
+                        os.killpg(os.getpgid(self.swift_process.pid), signal.SIGTERM)
+                        self.swift_process.wait(timeout=2)
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 # If process doesn't exist or doesn't terminate, try force kill
                 try:
-                    os.killpg(os.getpgid(self.swift_process.pid), signal.SIGKILL)
+                    if self.connection_mode == "stdio":
+                        self.swift_process.kill()
+                    else:
+                        # Check if pid is actually an integer (not a Mock)
+                        if isinstance(self.swift_process.pid, int):
+                            os.killpg(os.getpgid(self.swift_process.pid), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
             self.swift_process = None
 
+    async def _check_process_health(self) -> bool:
+        """Check if the Swift process is still running and healthy."""
+        if not self.swift_process:
+            return False
+
+        # Check if process is still running
+        if self.connection_mode == "stdio":
+            # For async subprocess, check returncode
+            if self.swift_process.returncode is not None:
+                return False
+        else:
+            # For sync subprocess, use poll()
+            if self.swift_process.poll() is not None:
+                return False
+
+        return True
+
+    async def _restart_process(self) -> None:
+        """Restart the Swift process with error handling and retry logic."""
+        if not self.restart_on_crash:
+            logger.info("Process restart is disabled")
+            raise ProcessCrashedError()
+
+        if self.restart_count >= self.max_restart_attempts:
+            error = ProcessRestartLimitExceededError(self.max_restart_attempts)
+            logger.error(str(error))
+            raise error
+
+        # Wait before restarting to avoid rapid restart loops
+        if self.restart_count > 0:
+            logger.info(f"Waiting {self.restart_delay}s before restart attempt {self.restart_count + 1}")
+            await asyncio.sleep(self.restart_delay)
+
+        self.restart_count += 1
+        self.last_restart_time = asyncio.get_event_loop().time()
+
+        logger.info(f"Attempting to restart Swift process (attempt {self.restart_count}/{self.max_restart_attempts})")
+
+        try:
+            # Clean up existing process
+            await self.stop()
+
+            # Start new process
+            await self.start()
+
+            logger.info(f"Swift process restarted successfully (attempt {self.restart_count})")
+
+        except Exception as e:
+            logger.error(f"Failed to restart Swift process: {e}")
+            if self.restart_count >= self.max_restart_attempts:
+                raise ProcessRestartLimitExceededError(self.max_restart_attempts, e)
+            else:
+                # Try again if we haven't exceeded the limit
+                await self._restart_process()
+
+    async def _ensure_process_healthy(self) -> None:
+        """Ensure the process is healthy, restart if necessary."""
+        if not await self._check_process_health():
+            logger.warning("Swift process is unhealthy, attempting restart")
+
+            # Determine the cause of the process failure
+            exit_code = None
+            stderr_output = None
+
+            if self.swift_process:
+                if self.connection_mode == "stdio":
+                    exit_code = self.swift_process.returncode
+                    # Try to read stderr if available
+                    try:
+                        if self.swift_process.stderr:
+                            stderr_data = await asyncio.wait_for(
+                                self.swift_process.stderr.read(),
+                                timeout=1.0
+                            )
+                            stderr_output = stderr_data.decode() if stderr_data else None
+                    except:
+                        pass
+                else:
+                    exit_code = self.swift_process.returncode
+
+            # Create appropriate error
+            crash_error = ProcessCrashedError(exit_code, stderr_output)
+            logger.error(f"Process crashed: {crash_error}")
+
+            # Attempt restart
+            await self._restart_process()
+
+    async def health_check(self) -> dict:
+        """Perform a comprehensive health check on the Swift service."""
+        try:
+            # Basic process health
+            process_healthy = await self._check_process_health()
+
+            # If process is healthy, try a simple ping request
+            if process_healthy:
+                start_time = asyncio.get_event_loop().time()
+                try:
+                    # Send a simple request to verify communication
+                    result = await self.send_request("is_available", {"projectName": "health_check"})
+                    response_time = asyncio.get_event_loop().time() - start_time
+                    communication_healthy = True
+                except:
+                    response_time = None
+                    communication_healthy = False
+            else:
+                response_time = None
+                communication_healthy = False
+
+            uptime = 0.0
+            if self.process_start_time > 0:
+                uptime = asyncio.get_event_loop().time() - self.process_start_time
+
+            health_status = {
+                "status": "healthy" if process_healthy and communication_healthy else "unhealthy",
+                "process_healthy": process_healthy,
+                "communication_healthy": communication_healthy,
+                "connection_mode": self.connection_mode,
+                "response_time_ms": response_time * 1000 if response_time else None,
+                "process_pid": self.swift_process.pid if self.swift_process else None,
+                "uptime_seconds": uptime,
+                "restart_count": self.restart_count,
+                "max_restart_attempts": self.max_restart_attempts,
+                "restart_on_crash": self.restart_on_crash,
+                "last_restart_time": self.last_restart_time if self.last_restart_time > 0 else None
+            }
+
+            # Log health check result
+            self.structured_logger.log_health_check(health_status["status"], health_status)
+
+            return health_status
+
+        except Exception as e:
+            return {
+                "status": "unhealthy",
+                "error": str(e),
+                "connection_mode": self.connection_mode,
+                "restart_count": self.restart_count
+            }
+
     async def start(self):
         """Start the Swift MCP service and connect to it."""
-        logger.info("Starting Swift service")
+        logger.info(f"Starting Swift service in {self.connection_mode} mode")
         if self.swift_process is None:
-             # Set the PATH to include the directory containing the Swift executable
+            # Set the PATH to include the directory containing the Swift executable
             env = os.environ.copy()
             script_dir = os.path.dirname(os.path.abspath(__file__))
             relative_swift_executable_dir = "../../swift-service/.build/debug"
@@ -106,39 +311,82 @@ class SwiftService:
             env["PATH"] = f"{swift_executable_dir}:{env.get('PATH', '')}"
             logger.info(f"Starting Swift service with executable at: {swift_executable_dir}")
 
-            # Start the Swift MCP service with a new process group
-            self.swift_process = subprocess.Popen(
-                [
-                    "./IndexStoreMCPService",
-                ],
-                cwd=swift_executable_dir,  # Set the working directory
-                env=env,  # Pass the updated environment
-                preexec_fn=os.setpgrp  # Create new process group
-            )
-            
-            # Give the service a moment to start
-            await asyncio.sleep(2)
-            
-            # Connect to the service
-            await self.connect()
+            if self.connection_mode == "stdio":
+                # Start the Swift MCP service in STDIO mode using async subprocess
+                try:
+                    self.swift_process = await asyncio.create_subprocess_exec(
+                        "./IndexStoreMCPService", "--stdio",
+                        cwd=swift_executable_dir,
+                        env=env,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE
+                    )
+                    logger.info("Swift service started in STDIO mode (async)")
+                    # Reset restart count on successful start
+                    self.restart_count = 0
+                    self.process_start_time = asyncio.get_event_loop().time()
+
+                    # Log process start event
+                    self.structured_logger.log_process_event("process_started", {
+                        "mode": "stdio",
+                        "pid": self.swift_process.pid if self.swift_process else None,
+                        "restart_count": self.restart_count
+                    })
+                except Exception as e:
+                    error = wrap_subprocess_error(e, "start_stdio", "stdio")
+                    logger.error(f"Failed to start STDIO Swift service: {error}")
+                    raise error
+            else:
+                # Start the Swift MCP service with a new process group (TCP mode)
+                self.swift_process = subprocess.Popen(
+                    ["./IndexStoreMCPService"],
+                    cwd=swift_executable_dir,
+                    env=env,
+                    preexec_fn=os.setpgrp  # Create new process group for TCP mode
+                )
+
+                # Give the TCP service a moment to start
+                await asyncio.sleep(2)
+
+                # Connect to the TCP service
+                await self.connect()
+
+                # Reset restart count on successful start
+                self.restart_count = 0
+                self.process_start_time = asyncio.get_event_loop().time()
 
     async def stop(self):
         """Stop the Swift service and clean up connections."""
-        logger.info("Stopping Swift service")
-        if self.writer:
+        logger.info(f"Stopping Swift service ({self.connection_mode} mode)")
+
+        if self.connection_mode == "tcp" and hasattr(self, 'writer') and self.writer:
             self.writer.close()
             await self.writer.wait_closed()
-        
+
         if self.swift_process:
             try:
-                # Try to terminate the process group
-                os.killpg(os.getpgid(self.swift_process.pid), signal.SIGTERM)
-                # Wait a bit for graceful termination
-                self.swift_process.wait(timeout=2)
+                if self.connection_mode == "stdio":
+                    # For stdio mode with async subprocess, gracefully terminate
+                    self.swift_process.terminate()
+                    try:
+                        await asyncio.wait_for(self.swift_process.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        # Force kill if graceful termination times out
+                        self.swift_process.kill()
+                        await self.swift_process.wait()
+                else:
+                    # For TCP mode, use process group termination (sync subprocess)
+                    os.killpg(os.getpgid(self.swift_process.pid), signal.SIGTERM)
+                    self.swift_process.wait(timeout=2)
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 # If process doesn't exist or doesn't terminate, try force kill
                 try:
-                    os.killpg(os.getpgid(self.swift_process.pid), signal.SIGKILL)
+                    if self.connection_mode == "stdio":
+                        self.swift_process.kill()
+                        await self.swift_process.wait()
+                    else:
+                        os.killpg(os.getpgid(self.swift_process.pid), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
             self.swift_process = None
@@ -161,61 +409,144 @@ class SwiftService:
         """Ensure the service is started and connected."""
         if self.swift_process is None:
             await self.start()
-        elif not self.reader or not self.writer:
+        elif self.connection_mode == "tcp" and (not self.reader or not self.writer):
             await self.connect()
 
     async def send_request(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """Send a request to the Swift service and get the response."""
-        await self.ensure_connected()
-        logger.info(f"Sending request to swift service: {method}({params})")
+        # Start request logging
+        request_id = self.structured_logger.log_request_start(method, params, self.connection_mode)
+        start_time = asyncio.get_event_loop().time()
+
         try:
+            await self.ensure_connected()
+
+            # Check process health before sending request
+            try:
+                await self._ensure_process_healthy()
+            except SwiftServiceError as e:
+                # If we can't restart the process, re-raise the error
+                duration_ms = (asyncio.get_event_loop().time() - start_time) * 1000
+                self.structured_logger.log_request_end(request_id, method, False, duration_ms, str(e))
+                raise McpError(
+                    ErrorData(
+                        code=INTERNAL_ERROR,
+                        message=str(e)
+                    )
+                )
+
+            self.structured_logger.debug(f"Sending request to swift service: {method}({params})")
+
             request = {
                 "id": str(id(params)),
                 "method": method,
                 "params": params
             }
 
-            self.writer.write(json.dumps(request).encode() + b'\n')
-            await self.writer.drain()
+            if self.connection_mode == "stdio":
+                # STDIO communication (async)
+                request_json = json.dumps(request)
+                logger.debug(f"Sending STDIO request: {request_json}")
 
-            response_data = await self.reader.readline()
-            response = json.loads(response_data.decode())
+                # Write request to stdin with newline (async)
+                self.swift_process.stdin.write((request_json + '\n').encode())
+                await self.swift_process.stdin.drain()
+
+                # Read response from stdout (async)
+                response_bytes = await self.swift_process.stdout.readline()
+                response_line = response_bytes.decode().strip()
+                logger.debug(f"Received STDIO response: {response_line}")
+
+                if not response_line:
+                    error = CommunicationError("read_response", "Swift service closed stdout unexpectedly", "stdio")
+                    logger.error(str(error))
+                    raise McpError(
+                        ErrorData(
+                            code=INTERNAL_ERROR,
+                            message=str(error)
+                        )
+                    )
+
+                try:
+                    response = json.loads(response_line)
+                except json.JSONDecodeError as e:
+                    error = wrap_json_error(e, response_line)
+                    logger.error(str(error))
+                    raise McpError(
+                        ErrorData(
+                            code=INTERNAL_ERROR,
+                            message=str(error)
+                        )
+                    )
+            else:
+                # TCP communication (existing logic)
+                self.writer.write(json.dumps(request).encode() + b'\n')
+                await self.writer.drain()
+
+                response_data = await self.reader.readline()
+                response = json.loads(response_data.decode())
             
             if "error" in response and response["error"]:
-                logger.error(f"Swift service error: {response['error']}")
+                error = SwiftIndexError(method, str(response["error"]))
+                logger.error(str(error))
                 raise McpError(
                     ErrorData(
                         code=INTERNAL_ERROR,
-                        message=str(response["error"])
+                        message=str(error)
                     )
                 )
 
             result = response["result"]
             if isinstance(result, dict) and "error" in result:
-                logger.error(f"Swift service error in result: {result['error']}")
+                error = SwiftIndexError(method, str(result["error"]))
+                logger.error(str(error))
                 raise McpError(
                     ErrorData(
                         code=INVALID_PARAMS,
-                        message=str(result["error"])
+                        message=str(error)
                     )
                 )
+
+            # Log successful completion
+            duration_ms = (asyncio.get_event_loop().time() - start_time) * 1000
+            response_size = len(json.dumps(result).encode()) if result else None
+            self.structured_logger.log_request_end(request_id, method, True, duration_ms,
+                                                 response_size=response_size)
 
             return result
 
         except json.JSONDecodeError as e:
-            logger.error(f"Failed to decode Swift service response: {str(e)}")
+            # This catches JSON errors from TCP mode (STDIO JSON errors are caught above)
+            duration_ms = (asyncio.get_event_loop().time() - start_time) * 1000
+            error = wrap_json_error(e, "")
+            self.structured_logger.log_request_end(request_id, method, False, duration_ms, str(error))
+            logger.error(str(error))
             raise McpError(
                 ErrorData(
                     code=INTERNAL_ERROR,
-                    message=f"Failed to decode Swift service response: {str(e)}"
+                    message=str(error)
+                )
+            )
+        except SwiftServiceError as e:
+            # Re-raise our custom errors as MCP errors (already logged above)
+            duration_ms = (asyncio.get_event_loop().time() - start_time) * 1000
+            self.structured_logger.log_request_end(request_id, method, False, duration_ms, str(e))
+            raise McpError(
+                ErrorData(
+                    code=INTERNAL_ERROR,
+                    message=str(e)
                 )
             )
         except Exception as e:
-            logger.error(f"Swift service error: {str(e)}")
+            # Wrap any other unexpected errors
+            duration_ms = (asyncio.get_event_loop().time() - start_time) * 1000
+            error = wrap_subprocess_error(e, f"send_request_{method}", self.connection_mode)
+            self.structured_logger.log_request_end(request_id, method, False, duration_ms, str(error))
+            logger.error(f"Unexpected error in send_request: {error}")
             raise McpError(
                 ErrorData(
                     code=INTERNAL_ERROR,
-                    message=f"Swift service error: {str(e)}"
+                    message=str(error)
                 )
             )
 

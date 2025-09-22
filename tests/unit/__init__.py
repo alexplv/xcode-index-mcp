@@ -1,0 +1,1 @@
+"""Unit tests for xcode-index-mcp."""

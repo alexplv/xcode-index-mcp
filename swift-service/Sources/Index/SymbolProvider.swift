@@ -47,7 +47,7 @@ class RealSymbolProvider: SymbolProvider {
             return customPath
         }
         // Default to hardcoded path
-        return "~/Xcode-DerivedData"
+        return "~/Library/Developer/Xcode/DerivedData"
     }
 
     init(indexReader: IndexReader? = nil) {
@@ -58,7 +58,7 @@ class RealSymbolProvider: SymbolProvider {
         let fileManager = FileManager.default
         let expandedPath = NSString(string: derivedDataPath).expandingTildeInPath
         let derivedDataURL = URL(fileURLWithPath: expandedPath)
-        print(derivedDataURL)
+        fputs("DerivedData path: \(derivedDataURL)\n", stderr)
         guard let contents = try? fileManager.contentsOfDirectory(at: derivedDataURL, includingPropertiesForKeys: nil) else {
             return nil
         }
@@ -71,27 +71,27 @@ class RealSymbolProvider: SymbolProvider {
     func isAvailable(projectName: String) -> ServiceStatus {
         if reader == nil || reader?.projectName != projectName {
             guard let storePath = findStorePath(projectName: projectName) else {
-                print("Store path not found")
+                fputs("Store path not found\n", stderr)
                 return ServiceStatus(available: false, error: "Store path not found for project: \(projectName)")
             }
 
             do {
                 let databasePath = NSTemporaryDirectory() + "index_\(getpid())"
-                print(RealSymbolProvider.libIndexStore)
+                fputs("Using IndexStore library at: \(RealSymbolProvider.libIndexStore)\n", stderr)
                 let library = try IndexStoreLibrary(dylibPath: RealSymbolProvider.libIndexStore)
                 let indexStore = try IndexStoreDB(
                     storePath: storePath,
                     databasePath: databasePath,
                     library: library
                 )
-                print("Initializing index reader")
+                fputs("Initializing index reader\n", stderr)
                 reader = RealIndexReader(
                     indexStore: indexStore,
                     projectName: projectName
                 )
-                print("Done initializing index reader")
+                fputs("Done initializing index reader\n", stderr)
             } catch let error {
-                print("Failed to initialize index reader: \(error)")
+                fputs("Failed to initialize index reader: \(error)\n", stderr)
                 return ServiceStatus(available: false, error: "Failed to initialize index reader: \(error)")
             }
         }
@@ -113,21 +113,21 @@ class RealSymbolProvider: SymbolProvider {
     }
 
     func symbolOccurrences(filePath: String, lineNumber: Int) -> SymbolOccurrences {
-        print("Receved request for symbol occurrences for \(filePath):\(lineNumber)")
+        fputs("Received request for symbol occurrences for \(filePath):\(lineNumber)\n", stderr)
         guard let reader = reader else {
             return SymbolOccurrences(symbols: [], location: "\(filePath):\(lineNumber)")
         }
         do {
             let occurrences = try reader.symbolOccurrences(inFilePath: filePath, lineNumber: lineNumber)
-            print("==== occurrences ====\n\(occurrences)")
+            fputs("==== occurrences ====\n\(occurrences)\n", stderr)
             let symbols = occurrences.map { CodableSymbol(from: $0.symbol) }
-            print("==== symbols =====\n\(symbols)")
+            fputs("==== symbols =====\n\(symbols)\n", stderr)
             return SymbolOccurrences(
                 symbols: symbols,
                 location: "\(filePath):\(lineNumber)"
             )
         } catch {
-            print("Error getting symbol occurrences: \(error)")
+            fputs("Error getting symbol occurrences: \(error)\n", stderr)
             return SymbolOccurrences(
                 symbols: [],
                 location: "\(filePath):\(lineNumber)",

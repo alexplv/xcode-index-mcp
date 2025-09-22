@@ -1,0 +1,1 @@
+"""Performance tests for xcode-index-mcp."""
